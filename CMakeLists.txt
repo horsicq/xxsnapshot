@@ -1,0 +1,114 @@
+cmake_minimum_required(VERSION 3.21)
+project(xxsnapshot VERSION 0.1.0 DESCRIPTION "System snapshot and difference library" LANGUAGES C)
+
+include(GNUInstallDirs)
+
+set(_xxsnapshot_top_level OFF)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_xxsnapshot_top_level ON)
+endif()
+
+option(XXSNAPSHOT_BUILD_TESTS "Build the xxsnapshot unit tests" ${_xxsnapshot_top_level})
+option(XXSNAPSHOT_LIVE_TESTS "Also register live tests that create and remove files, registry keys, objects and processes" ON)
+
+include(cmake/xxsnapshot_deps.cmake)
+
+set(XXSNAPSHOT_SOURCES
+    include/xxsnapshot/xxsnapshot.h
+    src/xxsnap_internal.h
+    src/xxsnap_util.c
+    src/xxsnap_providers.c
+    src/xxsnap_db.c
+    src/xxsnap_capture.c
+    src/xxsnap_snapshot.c
+    src/xxsnap_compare.c
+    src/xxsnap_diff.c
+    src/xxsnap_output.c
+    src/xxsnap_filter.c
+    src/providers/files_win32.c
+    src/providers/files_posix.c
+    src/providers/registry_win32.c
+    src/providers/objects_win32.c
+    src/providers/processes_win32.c
+    src/providers/processes_linux.c
+    src/providers/processes_macos.c
+    src/providers/services_win32.c
+    src/providers/services_linux.c
+    src/providers/services_macos.c
+    src/providers/drivers_win32.c
+    src/providers/drivers_linux.c
+    src/providers/drivers_macos.c
+    src/providers/other_posix.c
+    src/providers/plist.c)
+if(WIN32)
+    list(APPEND XXSNAPSHOT_SOURCES src/xxsnap_platform_win32.c)
+else()
+    list(APPEND XXSNAPSHOT_SOURCES src/xxsnap_platform_posix.c)
+endif()
+
+# Always static: the API exposes no allocator-crossing objects, but the
+# providers share internal state with the core.
+add_library(xxsnapshot STATIC ${XXSNAPSHOT_SOURCES})
+add_library(xxsnapshot::xxsnapshot ALIAS xxsnapshot)
+target_include_directories(xxsnapshot
+    PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(xxsnapshot PUBLIC XXSNAP_STATIC PRIVATE XXSNAP_BUILDING_LIBRARY)
+target_compile_features(xxsnapshot PUBLIC c_std_11)
+set_target_properties(xxsnapshot PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(xxsnapshot PUBLIC xxsql::xxsql xxsnapshot_xxfclib xxsql::xxfclib_core)
+if(WIN32)
+    target_compile_definitions(xxsnapshot PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+    target_link_libraries(xxsnapshot PUBLIC advapi32 ole32 oleaut32 shell32)
+elseif(APPLE)
+    target_compile_definitions(xxsnapshot PRIVATE _DARWIN_C_SOURCE)
+    find_library(XXSNAPSHOT_IOKIT IOKit)
+    find_library(XXSNAPSHOT_COREFOUNDATION CoreFoundation)
+    if(XXSNAPSHOT_IOKIT AND XXSNAPSHOT_COREFOUNDATION)
+        target_link_libraries(xxsnapshot PUBLIC "${XXSNAPSHOT_IOKIT}" "${XXSNAPSHOT_COREFOUNDATION}")
+        target_compile_definitions(xxsnapshot PRIVATE XXSNAPSHOT_HAVE_IOKIT=1)
+    endif()
+else()
+    target_compile_definitions(xxsnapshot PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
+endif()
+if(MSVC)
+    target_compile_options(xxsnapshot PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(xxsnapshot PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(XXSNAPSHOT_BUILD_TESTS)
+    enable_testing()
+    function(xxsnapshot_test name)
+        add_executable(${name} ${ARGN})
+        target_link_libraries(${name} PRIVATE xxsnapshot::xxsnapshot)
+        target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        set_target_properties(${name} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /W4 /utf-8)
+            target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+        else()
+            target_compile_options(${name} PRIVATE -Wall -Wextra)
+        endif()
+    endfunction()
+    xxsnapshot_test(xxsnapshot_unit tests/test_unit.c)
+    add_test(NAME xxsnapshot.unit COMMAND xxsnapshot_unit)
+    set_tests_properties(xxsnapshot.unit PROPERTIES LABELS unit)
+    if(XXSNAPSHOT_LIVE_TESTS)
+        foreach(provider IN ITEMS files registry objects processes services drivers)
+            # POSIX systems use live_<provider>_posix.c when the Windows test has a POSIX twin.
+            set(_xxsnap_live_src tests/live_${provider}.c)
+            if(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_${provider}_posix.c")
+                set(_xxsnap_live_src tests/live_${provider}_posix.c)
+            endif()
+            xxsnapshot_test(xxsnapshot_live_${provider} ${_xxsnap_live_src})
+            if(NOT WIN32)
+                find_package(Threads REQUIRED)
+                target_link_libraries(xxsnapshot_live_${provider} PRIVATE Threads::Threads)
+            endif()
+            add_test(NAME xxsnapshot.live.${provider} COMMAND xxsnapshot_live_${provider})
+            set_tests_properties(xxsnapshot.live.${provider} PROPERTIES LABELS live SKIP_RETURN_CODE 77 TIMEOUT 1800)
+        endforeach()
+    endif()
+endif()
