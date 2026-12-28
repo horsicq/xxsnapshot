@@ -292,10 +292,16 @@ typedef struct xxsnap_change_list {
 typedef struct xxsnap_diff_filter {
     uint32_t providers;        /* 0 = all */
     uint32_t changes;          /* mask of 1 << change kind; 0 = XXSNAP_CHANGE_MASK_ALL */
-    const char *path_contains; /* case-insensitive substring; implies flat */
+    const char *path_contains; /* literal UTF-8 substring with Unicode simple case folding. Implies flat. */
     bool flat;                 /* list matching changes by path instead of the tree */
     bool include_inherited;    /* flat lists: also rows inside added/removed subtrees */
 } xxsnap_diff_filter;
+
+/* path_contains uses Unicode 17.0.0 default simple case folding (C/S). One
+ * scalar maps to one scalar without locale, normalization, Turkic rules or
+ * multi-scalar expansions (for example, sharp s does not match "ss").
+ * Malformed UTF-8 bytes match identical bytes only, at scalar/byte boundaries.
+ * %, _ and backslash are literal characters. Filtering precedes pagination. */
 
 /* Tree mode: children of parent that match (or have matching rows below).
  * Flat mode: parent is ignored; every matching change of a provider in tree
@@ -334,7 +340,7 @@ typedef bool (*xxsnap_write_fn)(void *user, const char *data, size_t size);
 
 typedef struct xxsnap_report_options {
     xxsnap_format format;
-    xxsnap_diff_filter filter;
+    xxsnap_diff_filter filter; /* inherited rows: filter.include_inherited || expand */
     bool expand; /* list every node of added/removed subtrees */
     bool fields; /* text: one line per changed field */
 } xxsnap_report_options;
@@ -349,9 +355,14 @@ XXSNAP_API xxsnap_status xxsnap_report_file(const xxsnap_diff *diff, const xxsna
 XXSNAP_API const char *xxsnap_default_noise(const char *os);
 
 /* General glob: '*' = any run without a separator, '**' = any run,
- * '?' = one character that is not a separator. This helper treats '/' and
- * '\\' as equivalent separators. File-provider excludes/noise use source-OS
- * rules internally: only '/' on POSIX, both slash styles on Windows.
+ * '?' = one UTF-8 code point that is not a separator (each malformed byte
+ * counts separately). Case-insensitive matching uses Unicode 17.0.0 default
+ * simple case folding (C/S): one scalar per scalar, without normalization,
+ * Turkic mappings or multi-scalar expansions. Combining marks count separately.
+ * Malformed bytes match identical bytes only, at scalar/byte boundaries.
+ * This helper treats '/' and '\\' as equivalent separators. File-provider
+ * excludes/noise use source-OS rules internally: only '/' on POSIX, both slash
+ * styles on Windows.
  * Provider patterns match the escaped display paths returned by the snapshot API. */
 XXSNAP_API bool xxsnap_glob_match(const char *pattern, const char *text, bool case_insensitive);
 

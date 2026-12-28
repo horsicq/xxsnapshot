@@ -268,14 +268,30 @@ static int fold(int c)
     return (c >= 'A' && c <= 'Z') ? c + 32 : c;
 }
 
-/* The pattern's first literal run must appear at the same position. */
+/* The pattern's first literal run follows a prefix of '?' characters, whose
+ * byte length in the path can differ from their length in the pattern. */
 static bool literal_ok(const xxsnap_patterns *p, size_t i, const char *path, size_t n, bool ci, bool backslash_separator)
 {
-    size_t a = p->lit_start[i], len = p->lit_len[i], k;
+    size_t a = p->lit_start[i], len = p->lit_len[i], k, at = 0;
     const char *lit = p->items[i] + a;
-    if (a + len > n) return false;
-    for (k = 0; k < len; ++k) {
-        int x = (unsigned char)lit[k], y = (unsigned char)path[a + k];
+    for (k = 0; k < a; ++k) {
+        if (at == n || path[at] == '/' || (backslash_separator && path[at] == '\\')) return false;
+        at += xxsnap_utf8_unit_size(path + at, n - at);
+    }
+    if (!ci && len > n - at) return false;
+    for (k = 0; k < len;) {
+        int x, y;
+        if (at == n) return false;
+        x = (unsigned char)lit[k]; y = (unsigned char)path[at];
+        if (ci && (x >= 0x80 || y >= 0x80)) {
+            uint32_t a_folded, b_folded;
+            size_t an = xxsnap_utf8_folded_unit(lit + k, len - k, &a_folded);
+            size_t bn = xxsnap_utf8_folded_unit(path + at, n - at, &b_folded);
+            if (a_folded != b_folded) return false;
+            k += an;
+            at += bn;
+            continue;
+        }
         if (ci) {
             x = fold(x);
             y = fold(y);
@@ -285,6 +301,8 @@ static bool literal_ok(const xxsnap_patterns *p, size_t i, const char *path, siz
             if (y == '/') y = '\\';
         }
         if (x != y) return false;
+        ++k;
+        ++at;
     }
     return true;
 }

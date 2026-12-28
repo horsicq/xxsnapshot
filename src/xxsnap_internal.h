@@ -58,6 +58,17 @@ char *xxsnap_strndup(const char *text, size_t size);
 void xxsnap_set_error(char *error, size_t capacity, const char *format, ...);
 int xxsnap_ascii_casecmp(const char *a, const char *b);
 bool xxsnap_ascii_icontains(const char *haystack, const char *needle);
+/* One UTF-8 scalar, or one byte for malformed/overlong/surrogate input. */
+size_t xxsnap_utf8_unit_size(const char *text, size_t remaining);
+/* Unicode 17 default simple case folding (C/S); no normalization/expansion. */
+uint32_t xxsnap_unicode_simple_fold(uint32_t scalar);
+/* A nonempty UTF-8 unit, folded scalar or an out-of-range malformed-byte token. */
+size_t xxsnap_utf8_folded_unit(const char *text, size_t size, uint32_t *folded);
+typedef struct xxsnap_folded_unit { uint32_t scalar; size_t fallback; } xxsnap_folded_unit;
+typedef struct xxsnap_utf8_pattern { xxsnap_folded_unit *units; size_t count; } xxsnap_utf8_pattern;
+bool xxsnap_utf8_pattern_init(xxsnap_utf8_pattern *pattern, const char *needle, size_t size);
+void xxsnap_utf8_pattern_free(xxsnap_utf8_pattern *pattern);
+bool xxsnap_utf8_contains(const char *text, size_t size, const xxsnap_utf8_pattern *pattern);
 
 /* Display form of a stored name: valid UTF-8 is copied, control characters,
  * NUL and invalid/WTF-8 surrogate sequences become \xNN / \uDXXX escapes. */

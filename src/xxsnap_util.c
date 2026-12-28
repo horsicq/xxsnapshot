@@ -346,6 +346,89 @@ static size_t utf8_decode(const uint8_t *s, size_t n, uint32_t *cp, bool *surrog
     return len;
 }
 
+size_t xxsnap_utf8_unit_size(const char *text, size_t remaining)
+{
+    uint32_t cp;
+    bool surrogate;
+    size_t len;
+    if (!remaining) return 0;
+    len = utf8_decode((const uint8_t *)text, remaining, &cp, &surrogate);
+    return len && !surrogate ? len : 1;
+}
+
+typedef struct xxsnap_casefold_pair { uint32_t source, folded; } xxsnap_casefold_pair;
+#include "xxsnap_casefold.inc"
+
+uint32_t xxsnap_unicode_simple_fold(uint32_t scalar)
+{
+    size_t first = 0, last = XXSNAP_COUNTOF(xxsnap_casefold_pairs);
+    if (scalar < 0x80) return (uint32_t)ascii_lower((int)scalar);
+    while (first < last) {
+        size_t mid = first + (last - first) / 2;
+        if (xxsnap_casefold_pairs[mid].source < scalar) first = mid + 1;
+        else last = mid;
+    }
+    return first < XXSNAP_COUNTOF(xxsnap_casefold_pairs) && xxsnap_casefold_pairs[first].source == scalar
+        ? xxsnap_casefold_pairs[first].folded : scalar;
+}
+
+size_t xxsnap_utf8_folded_unit(const char *text, size_t size, uint32_t *folded)
+{
+    bool surrogate;
+    uint32_t cp;
+    size_t n = utf8_decode((const uint8_t *)text, size, &cp, &surrogate);
+    if (!n || surrogate) {
+        *folded = 0x110000u + (unsigned char)*text;
+        return 1;
+    }
+    *folded = xxsnap_unicode_simple_fold(cp);
+    return n;
+}
+
+bool xxsnap_utf8_pattern_init(xxsnap_utf8_pattern *pattern, const char *needle, size_t size)
+{
+    size_t at, count = 0, i;
+    memset(pattern, 0, sizeof(*pattern));
+    if (!needle && size) return false;
+    for (at = 0; at < size; at += xxsnap_utf8_unit_size(needle + at, size - at)) ++count;
+    if (!count) return true;
+    if (count > SIZE_MAX / sizeof(*pattern->units)) return false;
+    pattern->units = (xxsnap_folded_unit *)malloc(count * sizeof(*pattern->units));
+    if (!pattern->units) return false;
+    pattern->count = count;
+    for (at = 0, i = 0; i < count; ++i) {
+        uint32_t cp;
+        size_t prefix = i ? pattern->units[i - 1].fallback : 0;
+        at += xxsnap_utf8_folded_unit(needle + at, size - at, &cp);
+        pattern->units[i].scalar = cp;
+        while (prefix && pattern->units[prefix].scalar != cp) prefix = pattern->units[prefix - 1].fallback;
+        if (i && pattern->units[prefix].scalar == cp) ++prefix;
+        pattern->units[i].fallback = prefix;
+    }
+    return true;
+}
+
+void xxsnap_utf8_pattern_free(xxsnap_utf8_pattern *pattern)
+{
+    free(pattern->units);
+    memset(pattern, 0, sizeof(*pattern));
+}
+
+bool xxsnap_utf8_contains(const char *text, size_t size, const xxsnap_utf8_pattern *pattern)
+{
+    size_t at = 0, matched = 0;
+    if (!pattern->count) return true;
+    if (!text) return false;
+    while (at < size) {
+        uint32_t cp;
+        at += xxsnap_utf8_folded_unit(text + at, size - at, &cp);
+        while (matched && pattern->units[matched].scalar != cp) matched = pattern->units[matched - 1].fallback;
+        if (pattern->units[matched].scalar == cp) ++matched;
+        if (matched == pattern->count) return true;
+    }
+    return false;
+}
+
 static bool escape_name(xxsnap_sb *out, const void *name, size_t size, bool backslashes)
 {
     const uint8_t *s = (const uint8_t *)name;
@@ -520,6 +603,7 @@ uint64_t xxsnap_get_be64(const uint8_t *in)
 typedef struct glob_state {
     bool ci, exhausted, backslash_separator;
     unsigned long budget;
+    const char *pattern_end, *text_end;
 } glob_state;
 
 static bool is_sep(const glob_state *st, char c)
@@ -541,28 +625,46 @@ static bool glob_rec(glob_state *st, const char *p, const char *t)
             p += 2;
             while (*p == '*') ++p;
             if (!*p) return true;
-            for (;; ++t) {
+            for (;;) {
                 if (glob_rec(st, p, t)) return true;
                 if (st->exhausted || !*t) return false;
+                t += (unsigned char)*t < 0x80 ? 1 : xxsnap_utf8_unit_size(t, (size_t)(st->text_end - t));
             }
         }
         if (*p == '*') {
             ++p;
             if (!*p) {
-                for (; *t; ++t)
-                    if (is_sep(st, *t)) return false;
-                return true;
+                return !strchr(t, '/') && (!st->backslash_separator || !strchr(t, '\\'));
             }
-            for (;; ++t) {
+            for (;;) {
                 if (glob_rec(st, p, t)) return true;
                 if (st->exhausted || !*t || is_sep(st, *t)) return false;
+                t += (unsigned char)*t < 0x80 ? 1 : xxsnap_utf8_unit_size(t, (size_t)(st->text_end - t));
             }
         }
         if (!*t) return false;
         if (*p == '?') {
             if (is_sep(st, *t)) return false;
+            ++p;
+            t += (unsigned char)*t < 0x80 ? 1 : xxsnap_utf8_unit_size(t, (size_t)(st->text_end - t));
+            continue;
         } else if (is_sep(st, *p)) {
             if (!is_sep(st, *t)) return false;
+        } else if (st->ci && ((unsigned char)*p >= 0x80 || (unsigned char)*t >= 0x80)) {
+            uint32_t pc, tc;
+            size_t pn = xxsnap_utf8_folded_unit(p, (size_t)(st->pattern_end - p), &pc);
+            size_t tn = xxsnap_utf8_folded_unit(t, (size_t)(st->text_end - t), &tc);
+            if (pc != tc) return false;
+            p += pn;
+            t += tn;
+            continue;
+        } else if ((unsigned char)*p >= 0x80) {
+            size_t pn = xxsnap_utf8_unit_size(p, (size_t)(st->pattern_end - p));
+            size_t tn = xxsnap_utf8_unit_size(t, (size_t)(st->text_end - t));
+            if (pn != tn || memcmp(p, t, pn)) return false;
+            p += pn;
+            t += tn;
+            continue;
         } else if (st->ci ? ascii_lower((unsigned char)*p) != ascii_lower((unsigned char)*t) : *p != *t) {
             return false;
         }
@@ -586,6 +688,8 @@ bool xxsnap_glob_match_path(const char *pattern, const char *text, bool case_ins
     st.backslash_separator = separator != '/';
     st.exhausted = false;
     st.budget = 200000;
+    st.pattern_end = q;
+    st.text_end = text + strlen(text);
     return glob_rec(&st, pattern, text);
 }
 

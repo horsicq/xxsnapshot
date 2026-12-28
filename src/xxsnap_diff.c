@@ -91,23 +91,21 @@ xxsnap_status xxsnap_diff_summary(const xxsnap_diff *diff, xxsnap_summary *out)
     return r == XXSQL_DONE ? XXSNAP_OK : XXSNAP_DATABASE_ERROR;
 }
 
-/* WHERE clause for a filter. Parameters: ?1 parent, ?2 provider mask,
- * ?3 LIKE pattern (flat mode with a path filter). */
-static bool build_where(xxsnap_sb *sql, const xxsnap_diff_filter *f, bool *use_like)
+/* SQL handles structural filters; UTF-8 substring matching happens before
+ * pagination in C. Parameters: ?1 parent, ?2 provider mask. */
+static bool build_where(xxsnap_sb *sql, const xxsnap_diff_filter *f)
 {
     static const char *const below[6] = {NULL, "below_added", "below_removed", "below_modified", "below_kind", "below_access"};
     uint32_t changes = f && f->changes ? f->changes : XXSNAP_CHANGE_MASK_ALL;
     bool flat = f && (f->flat || (f->path_contains && *f->path_contains));
     bool first = true;
     int k;
-    *use_like = f && f->path_contains && *f->path_contains;
     xxsnap_sb_puts(sql, " WHERE (provider & ?2) != 0");
     if (!flat) xxsnap_sb_puts(sql, " AND parent = ?1");
     else {
         xxsnap_sb_puts(sql, " AND change != 0");
         if (!f->include_inherited) xxsnap_sb_puts(sql, " AND inherited = 0");
     }
-    if (*use_like) xxsnap_sb_puts(sql, " AND path LIKE ?3 ESCAPE '\\'");
     xxsnap_sb_puts(sql, " AND (");
     for (k = 1; k < 6; ++k) {
         if (!(changes & (1u << k))) continue;
@@ -120,25 +118,10 @@ static bool build_where(xxsnap_sb *sql, const xxsnap_diff_filter *f, bool *use_l
     return !sql->failed;
 }
 
-static bool bind_filter(xxsql_stmt *st, int64_t parent, const xxsnap_diff_filter *f, bool use_like)
+static bool bind_filter(xxsql_stmt *st, int64_t parent, const xxsnap_diff_filter *f)
 {
     uint32_t providers = f && f->providers ? f->providers : XXSNAP_PROVIDER_ALL;
     if (xxsql_bind_int64(st, 1, parent) != XXSQL_OK || xxsql_bind_int64(st, 2, providers) != XXSQL_OK) return false;
-    if (use_like) {
-        xxsnap_sb like;
-        const char *p;
-        bool ok;
-        xxsnap_sb_init(&like);
-        xxsnap_sb_putc(&like, '%');
-        for (p = f->path_contains; *p; ++p) {
-            if (*p == '%' || *p == '_' || *p == '\\') xxsnap_sb_putc(&like, '\\');
-            xxsnap_sb_putc(&like, *p);
-        }
-        xxsnap_sb_putc(&like, '%');
-        ok = !like.failed && xxsql_bind_text(st, 3, like.data, like.size) == XXSQL_OK;
-        xxsnap_sb_free(&like);
-        return ok;
-    }
     return true;
 }
 
@@ -146,22 +129,41 @@ xxsnap_status xxsnap_diff_count(const xxsnap_diff *diff, int64_t parent, const x
 {
     xxsnap_sb sql;
     xxsql_stmt *st = NULL;
-    bool like;
+    bool search;
+    xxsnap_utf8_pattern pattern = {0};
     xxsnap_status status = XXSNAP_DATABASE_ERROR;
     if (!diff || !count) return XXSNAP_INVALID_ARGUMENT;
     *count = 0;
+    search = filter && filter->path_contains && *filter->path_contains;
+    if (search && !xxsnap_utf8_pattern_init(&pattern, filter->path_contains, strlen(filter->path_contains))) return XXSNAP_OUT_OF_MEMORY;
     xxsnap_sb_init(&sql);
-    xxsnap_sb_puts(&sql, "SELECT COUNT(*) FROM change");
-    if (!build_where(&sql, filter, &like)) {
+    xxsnap_sb_puts(&sql, search ? "SELECT path FROM change" : "SELECT COUNT(*) FROM change");
+    if (!build_where(&sql, filter)) {
+        xxsnap_utf8_pattern_free(&pattern);
         xxsnap_sb_free(&sql);
         return XXSNAP_OUT_OF_MEMORY;
     }
-    if (xxsql_prepare(diff->db, sql.data, &st, NULL) == XXSQL_OK && bind_filter(st, parent, filter, like) && xxsql_step(st) == XXSQL_ROW) {
-        *count = (uint64_t)xxsql_column_int64(st, 0);
-        status = XXSNAP_OK;
+    if (xxsql_prepare(diff->db, sql.data, &st, NULL) == XXSQL_OK && bind_filter(st, parent, filter)) {
+        if (!search) {
+            if (xxsql_step(st) == XXSQL_ROW) {
+                *count = (uint64_t)xxsql_column_int64(st, 0);
+                status = XXSNAP_OK;
+            }
+        } else {
+            xxsql_result r;
+            while ((r = xxsql_step(st)) == XXSQL_ROW) {
+                size_t size = 0;
+                const char *path = xxsql_column_text(st, 0, &size);
+                if (!path) { r = XXSQL_NOMEM; break; }
+                if (xxsnap_utf8_contains(path, size, &pattern)) ++*count;
+            }
+            status = r == XXSQL_DONE ? XXSNAP_OK : r == XXSQL_NOMEM ? XXSNAP_OUT_OF_MEMORY : XXSNAP_DATABASE_ERROR;
+            if (status != XXSNAP_OK) *count = 0;
+        }
     }
     if (st) xxsql_finalize(st);
     xxsnap_sb_free(&sql);
+    xxsnap_utf8_pattern_free(&pattern);
     return status;
 }
 
@@ -205,23 +207,28 @@ xxsnap_status xxsnap_diff_children(const xxsnap_diff *diff, int64_t parent, cons
     xxsnap_sb sql;
     xxsql_stmt *st = NULL;
     xxsql_result r = XXSQL_ERROR;
-    bool like, flat;
+    bool search, flat;
+    xxsnap_utf8_pattern pattern = {0};
     size_t cap = 0;
     if (!diff || !out) return XXSNAP_INVALID_ARGUMENT;
     out->items = NULL;
     out->count = 0;
     flat = filter && (filter->flat || (filter->path_contains && *filter->path_contains));
+    search = filter && filter->path_contains && *filter->path_contains;
+    if (search && !xxsnap_utf8_pattern_init(&pattern, filter->path_contains, strlen(filter->path_contains))) return XXSNAP_OUT_OF_MEMORY;
     xxsnap_sb_init(&sql);
     xxsnap_sb_puts(&sql,
                    "SELECT id, parent, provider, change, kind, old_kind, inherited, name, path, summary, children, "
                    "subtree, below_added, below_removed, below_modified, below_kind, below_access FROM change");
-    if (!build_where(&sql, filter, &like)) {
+    if (!build_where(&sql, filter)) {
+        xxsnap_utf8_pattern_free(&pattern);
         xxsnap_sb_free(&sql);
         return XXSNAP_OUT_OF_MEMORY;
     }
     xxsnap_sb_puts(&sql, flat ? " ORDER BY provider, id" : " ORDER BY id");
-    xxsnap_sb_printf(&sql, " LIMIT %llu OFFSET %llu", (unsigned long long)(limit ? limit : (size_t)-1 >> 1), (unsigned long long)offset);
-    if (sql.failed || xxsql_prepare(diff->db, sql.data, &st, NULL) != XXSQL_OK || !bind_filter(st, parent, filter, like)) {
+    if (!search) xxsnap_sb_printf(&sql, " LIMIT %llu OFFSET %llu", (unsigned long long)(limit ? limit : (size_t)-1 >> 1), (unsigned long long)offset);
+    if (sql.failed || xxsql_prepare(diff->db, sql.data, &st, NULL) != XXSQL_OK || !bind_filter(st, parent, filter)) {
+        xxsnap_utf8_pattern_free(&pattern);
         if (st) xxsql_finalize(st);
         xxsnap_sb_free(&sql);
         return XXSNAP_DATABASE_ERROR;
@@ -229,6 +236,13 @@ xxsnap_status xxsnap_diff_children(const xxsnap_diff *diff, int64_t parent, cons
     while ((r = xxsql_step(st)) == XXSQL_ROW) {
         xxsnap_change *c;
         int k;
+        if (search) {
+            size_t size = 0;
+            const char *path = xxsql_column_text(st, 8, &size);
+            if (!path) { r = XXSQL_NOMEM; break; }
+            if (!xxsnap_utf8_contains(path, size, &pattern)) continue;
+            if (offset) { --offset; continue; }
+        }
         if (out->count == cap) {
             size_t ncap = cap ? cap * 2 : 64;
             xxsnap_change *p = (xxsnap_change *)realloc(out->items, ncap * sizeof(xxsnap_change));
@@ -261,9 +275,11 @@ xxsnap_status xxsnap_diff_children(const xxsnap_diff *diff, int64_t parent, cons
             r = XXSQL_NOMEM;
             break;
         }
+        if (search && limit && out->count == limit) { r = XXSQL_DONE; break; }
     }
     xxsql_finalize(st);
     xxsnap_sb_free(&sql);
+    xxsnap_utf8_pattern_free(&pattern);
     if (r != XXSQL_DONE) {
         xxsnap_change_list_free(out);
         return r == XXSQL_NOMEM ? XXSNAP_OUT_OF_MEMORY : XXSNAP_DATABASE_ERROR;

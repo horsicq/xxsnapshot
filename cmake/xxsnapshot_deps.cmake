@@ -1,10 +1,9 @@
 # Dependencies of xxsnapshot.
 #
 # xxsql brings SQLite and a focused xxfclib core (I/O, strings, progress).
-# xxsnapshot adds the few other xxfclib sources it needs (SHA-256) as its own
-# small archive. Never link the full xxfclib::xxfclib target next to xxsql:
-# the full archive embeds a separate SQLite engine with global sqlite3_*
-# symbols (see xxsql/cmake/xxsql_xxfclib.cmake).
+# Reuse the public xxsql::xxfclib_core target, including parent-provided cores,
+# to avoid duplicate sources and unrelated dependencies from the full
+# xxfclib::xxfclib target. xxsnapshot adds only its own small SHA-256 slice.
 
 set(XXSNAPSHOT_XXSQL_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../xxsql" CACHE PATH "xxsql source checkout")
 set(XXSNAPSHOT_XXFCLIB_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../xxfclib" CACHE PATH "xxfclib source checkout")
@@ -40,13 +39,16 @@ if(NOT TARGET xxsnapshot_xxfclib)
             message(FATAL_ERROR "xxsnapshot needs ${_xxsnap_file}; set XXSNAPSHOT_XXFCLIB_SOURCE_DIR to a complete xxfclib checkout")
         endif()
     endforeach()
-    # The extra slice must not repeat a source the xxsql core already compiles.
-    get_target_property(_xxsnap_core_sources xxsql_xxfclib SOURCES)
-    foreach(_xxsnap_file IN LISTS _xxsnap_fc_sources)
-        if(_xxsnap_file IN_LIST _xxsnap_core_sources)
-            message(FATAL_ERROR "xxsnapshot_xxfclib repeats ${_xxsnap_file}, which xxsql's core already builds")
-        endif()
-    endforeach()
+    # The extra slice must not repeat a source the accepted core already
+    # compiles. Imported archives need not expose a SOURCES list.
+    get_target_property(_xxsnap_core_sources xxsql::xxfclib_core SOURCES)
+    if(_xxsnap_core_sources)
+        foreach(_xxsnap_file IN LISTS _xxsnap_fc_sources)
+            if(_xxsnap_file IN_LIST _xxsnap_core_sources)
+                message(FATAL_ERROR "xxsnapshot_xxfclib repeats ${_xxsnap_file}, which xxsql's core already builds")
+            endif()
+        endforeach()
+    endif()
     add_library(xxsnapshot_xxfclib STATIC ${_xxsnap_fc_sources})
     target_link_libraries(xxsnapshot_xxfclib PUBLIC xxsql::xxfclib_core)
     target_include_directories(xxsnapshot_xxfclib PRIVATE "${_xxsnap_fc}/include" "${_xxsnap_fc}/src")

@@ -163,7 +163,7 @@ static xxsnap_status for_each_change(const xxsnap_diff *d, const xxsnap_report_o
     size_t offset = 0;
     f.providers = provider;
     f.flat = true;
-    f.include_inherited = opt->expand;
+    f.include_inherited = f.include_inherited || opt->expand;
     for (;;) {
         xxsnap_change_list list;
         size_t i, got;

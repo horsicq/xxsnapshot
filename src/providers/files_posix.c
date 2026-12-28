@@ -670,6 +670,11 @@ static xxsnap_status walk(fp_ctx *c, const char *root)
     xxsnap_status st = XXSNAP_OK;
     size_t root_len = strlen(root);
 
+    if (c->need_display) {
+        xxsnap_sb_clear(&c->tmp);
+        if (!xxsnap_escape_posix_name(&c->tmp, root, root_len)) return XXSNAP_OUT_OF_MEMORY;
+        if (xxsnap_cap_excluded(c->cap, xxsnap_sb_cstr(&c->tmp))) return XXSNAP_OK;
+    }
     e = fp_stat_at(AT_FDCWD, root, true, &s);
     if (e) {
         fp_error(error, sizeof(error), e);
