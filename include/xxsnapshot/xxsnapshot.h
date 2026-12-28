@@ -7,7 +7,10 @@
  *
  * All strings are UTF-8. Names that are not valid UTF-8 (unpaired UTF-16
  * surrogates, raw POSIX bytes, registry names with NUL characters) are stored
- * losslessly and escaped only in the display strings this API returns. */
+ * losslessly and escaped only in the display strings this API returns.
+ * POSIX file display names escape literal backslashes as \\ and controls or
+ * invalid bytes as \xNN (surrogates as \uDXXX), so names remain distinct.
+ * Display paths use these escaped names and are not filesystem paths. */
 #ifndef XXSNAPSHOT_H
 #define XXSNAPSHOT_H
 
@@ -345,8 +348,11 @@ XXSNAP_API xxsnap_status xxsnap_report_file(const xxsnap_diff *diff, const xxsna
  * newline separated, "provider:pattern". */
 XXSNAP_API const char *xxsnap_default_noise(const char *os);
 
-/* Glob used for excludes and noise: '*' = any run without a separator,
- * '**' = any run, '?' = one character that is not a separator. */
+/* General glob: '*' = any run without a separator, '**' = any run,
+ * '?' = one character that is not a separator. This helper treats '/' and
+ * '\\' as equivalent separators. File-provider excludes/noise use source-OS
+ * rules internally: only '/' on POSIX, both slash styles on Windows.
+ * Provider patterns match the escaped display paths returned by the snapshot API. */
 XXSNAP_API bool xxsnap_glob_match(const char *pattern, const char *text, bool case_insensitive);
 
 #ifdef __cplusplus

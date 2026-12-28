@@ -662,8 +662,9 @@ bool xxsnap_format_field(const xxsnap_provider_desc *desc, const xxsnap_row *row
     return xxsnap_escape_name(out, v->p, v->size);
 }
 
-bool xxsnap_row_label(const xxsnap_provider_desc *desc, const xxsnap_row *row, xxsnap_sb *out)
+bool xxsnap_row_label(const xxsnap_provider_desc *desc, const xxsnap_row *row, char files_separator, xxsnap_sb *out)
 {
+    if (desc->id == XXSNAP_PROVIDER_FILES && files_separator == '/') return xxsnap_escape_posix_name(out, row->name, row->name_size);
     if (desc->label) return desc->label(row, out);
     return xxsnap_escape_name(out, row->name, row->name_size);
 }

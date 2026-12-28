@@ -24,6 +24,7 @@ struct xxsnap_cap {
     xxsnap_sb warning;
     size_t warning_lines;
     char *roots;
+    const char *output_path; /* Active writer's native path; owned by partial. */
     xxsnap_patterns excludes;
     bool db_failed;
     char error[512];
@@ -44,6 +45,10 @@ const xxsnap_capture_options *xxsnap_cap_options(const xxsnap_cap *cap)
 const xxsnap_provider_desc *xxsnap_cap_provider(const xxsnap_cap *cap)
 {
     return cap->desc;
+}
+const char *xxsnap_cap_output_path(const xxsnap_cap *cap)
+{
+    return cap->output_path;
 }
 xx_pd_struct *xxsnap_cap_pd(xxsnap_cap *cap)
 {
@@ -92,12 +97,44 @@ void xxsnap_cap_set_roots(xxsnap_cap *cap, const char *roots)
 
 bool xxsnap_cap_excluded(xxsnap_cap *cap, const char *display_path)
 {
-    return cap->excludes.count && xxsnap_patterns_match(&cap->excludes, cap->desc->id, display_path, cap->desc->case_insensitive);
+    return cap->excludes.count && xxsnap_patterns_match(&cap->excludes, cap->desc->id, display_path, cap->desc->case_insensitive, cap->desc->sep);
 }
 
 static bool db_fail(xxsnap_cap *cap, const char *what)
 {
     if (!cap->db_failed) snprintf(cap->error, sizeof(cap->error), "%s: %s", what, xxsql_error(cap->db));
+    cap->db_failed = true;
+    return false;
+}
+
+/* Some SQLite builds refuse OFF without reporting a SQL error. Verify the
+ * result and use an in-memory journal rather than create a capture artifact. */
+static bool configure_journal(xxsnap_cap *cap)
+{
+    static const char *const sql[] = {"PRAGMA journal_mode=OFF", "PRAGMA journal_mode=MEMORY"};
+    static const char *const expected[] = {"off", "memory"};
+    size_t i;
+    for (i = 0; i < XXSNAP_COUNTOF(sql); ++i) {
+        xxsql_stmt *statement = NULL;
+        const char *mode;
+        size_t length = 0;
+        bool accepted;
+        if (xxsql_prepare(cap->db, sql[i], &statement, NULL) != XXSQL_OK) return db_fail(cap, "journal mode");
+        if (xxsql_step(statement) != XXSQL_ROW || !(mode = xxsql_column_text(statement, 0, &length))) {
+            db_fail(cap, "journal mode");
+            xxsql_finalize(statement);
+            return false;
+        }
+        accepted = length == strlen(expected[i]) && !memcmp(mode, expected[i], length);
+        if (xxsql_step(statement) != XXSQL_DONE) {
+            db_fail(cap, "journal mode");
+            xxsql_finalize(statement);
+            return false;
+        }
+        if (xxsql_finalize(statement) != XXSQL_OK) return db_fail(cap, "journal mode");
+        if (accepted) return true;
+    }
+    snprintf(cap->error, sizeof(cap->error), "snapshot writer requires off or memory journal mode");
     cap->db_failed = true;
     return false;
 }
@@ -441,7 +478,8 @@ xxsnap_status xxsnap_capture_with(const xxsnap_capture_options *options, const c
         status = XXSNAP_IO_ERROR;
         goto done;
     }
-    if (xxsql_exec(cap.db, "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=8192;") != XXSQL_OK || xxsql_exec(cap.db, sql.data) != XXSQL_OK ||
+    cap.output_path = partial.data;
+    if (!configure_journal(&cap) || xxsql_exec(cap.db, "PRAGMA synchronous=OFF; PRAGMA page_size=8192;") != XXSQL_OK || xxsql_exec(cap.db, sql.data) != XXSQL_OK ||
         !prepare_statements(&cap)) {
         db_fail(&cap, "schema");
         status = XXSNAP_DATABASE_ERROR;

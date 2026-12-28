@@ -346,7 +346,7 @@ static size_t utf8_decode(const uint8_t *s, size_t n, uint32_t *cp, bool *surrog
     return len;
 }
 
-bool xxsnap_escape_name(xxsnap_sb *out, const void *name, size_t size)
+static bool escape_name(xxsnap_sb *out, const void *name, size_t size, bool backslashes)
 {
     const uint8_t *s = (const uint8_t *)name;
     size_t i = 0;
@@ -362,12 +362,24 @@ bool xxsnap_escape_name(xxsnap_sb *out, const void *name, size_t size)
         }
         if (surrogate) {
             if (!xxsnap_sb_printf(out, "\\u%04X", (unsigned)cp)) return false;
+        } else if (backslashes && cp == '\\') {
+            if (!xxsnap_sb_puts(out, "\\\\")) return false;
         } else if (cp < 0x20 || cp == 0x7F) {
             if (!xxsnap_sb_printf(out, "\\x%02X", (unsigned)cp)) return false;
         } else if (!xxsnap_sb_append(out, s + i, len)) return false;
         i += len;
     }
     return !out->failed;
+}
+
+bool xxsnap_escape_name(xxsnap_sb *out, const void *name, size_t size)
+{
+    return escape_name(out, name, size, false);
+}
+
+bool xxsnap_escape_posix_name(xxsnap_sb *out, const void *name, size_t size)
+{
+    return escape_name(out, name, size, true);
 }
 
 bool xxsnap_json_escape(xxsnap_sb *out, const char *text, size_t size)
@@ -506,13 +518,13 @@ uint64_t xxsnap_get_be64(const uint8_t *in)
 /* ----------------------------------------------------------------- glob */
 
 typedef struct glob_state {
-    bool ci, exhausted;
+    bool ci, exhausted, backslash_separator;
     unsigned long budget;
 } glob_state;
 
-static bool is_sep(char c)
+static bool is_sep(const glob_state *st, char c)
 {
-    return c == '\\' || c == '/';
+    return c == '/' || (st->backslash_separator && c == '\\');
 }
 
 /* Exhausting the work budget is permanent and ends every pending loop, so a
@@ -538,19 +550,19 @@ static bool glob_rec(glob_state *st, const char *p, const char *t)
             ++p;
             if (!*p) {
                 for (; *t; ++t)
-                    if (is_sep(*t)) return false;
+                    if (is_sep(st, *t)) return false;
                 return true;
             }
             for (;; ++t) {
                 if (glob_rec(st, p, t)) return true;
-                if (st->exhausted || !*t || is_sep(*t)) return false;
+                if (st->exhausted || !*t || is_sep(st, *t)) return false;
             }
         }
         if (!*t) return false;
         if (*p == '?') {
-            if (is_sep(*t)) return false;
-        } else if (is_sep(*p)) {
-            if (!is_sep(*t)) return false;
+            if (is_sep(st, *t)) return false;
+        } else if (is_sep(st, *p)) {
+            if (!is_sep(st, *t)) return false;
         } else if (st->ci ? ascii_lower((unsigned char)*p) != ascii_lower((unsigned char)*t) : *p != *t) {
             return false;
         }
@@ -560,7 +572,7 @@ static bool glob_rec(glob_state *st, const char *p, const char *t)
     return !*t;
 }
 
-bool xxsnap_glob_match(const char *pattern, const char *text, bool case_insensitive)
+bool xxsnap_glob_match_path(const char *pattern, const char *text, bool case_insensitive, char separator)
 {
     glob_state st;
     size_t stars = 0;
@@ -571,9 +583,15 @@ bool xxsnap_glob_match(const char *pattern, const char *text, bool case_insensit
         if (*q == '*') ++stars;
     if (stars > 32 || (size_t)(q - pattern) > 4096) return false;
     st.ci = case_insensitive;
+    st.backslash_separator = separator != '/';
     st.exhausted = false;
     st.budget = 200000;
     return glob_rec(&st, pattern, text);
+}
+
+bool xxsnap_glob_match(const char *pattern, const char *text, bool case_insensitive)
+{
+    return xxsnap_glob_match_path(pattern, text, case_insensitive, '\\');
 }
 
 /* ---------------------------------------------------------------- arena */

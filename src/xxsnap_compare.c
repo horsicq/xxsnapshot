@@ -417,13 +417,13 @@ static bool pop_frame(cmp_ctx *c)
 static bool row_path(const cmp_ctx *c, const xxsnap_provider_desc *d, const xxsnap_row *r, const char *parent_path, xxsnap_sb *label, xxsnap_sb *path)
 {
     xxsnap_sb_clear(label);
-    if (!xxsnap_row_label(d, r, label)) return false;
+    if (!xxsnap_row_label(d, r, c->sep[0], label)) return false;
     return xxsnap_join_path(path, parent_path, c->sep[xxsnap_provider_index(d->id)], xxsnap_sb_cstr(label));
 }
 
 static bool noise_hit(cmp_ctx *c, const xxsnap_provider_desc *d, const char *path)
 {
-    return c->noise.count && xxsnap_patterns_match(&c->noise, d->id, path, c->ci[xxsnap_provider_index(d->id)]);
+    return c->noise.count && xxsnap_patterns_match(&c->noise, d->id, path, c->ci[xxsnap_provider_index(d->id)], c->sep[0]);
 }
 
 /* Every normal field of an added/removed row, as before (removed) or after. */
@@ -595,7 +595,7 @@ static bool process_pair(cmp_ctx *c, const xxsnap_provider_desc *d, const xxsnap
     /* Per-user service instances get a new name suffix at every logon (key =
      * template NUL "INSTANCE"): their name is volatile like the suffix field. */
     if (!same_name(a, b) && !(d->id == XXSNAP_PROVIDER_SERVICES && !c->opt->compare_volatile && a->key_size >= 9 && !memcmp(a->key + a->key_size - 9, "\0INSTANCE", 9))) {
-        xxsnap_row_label(d, a, &aname);
+        xxsnap_row_label(d, a, c->sep[0], &aname);
         diffs[n].field = SIZE_MAX;
         diffs[n].pseudo = "name";
         diffs[n].before = xxsnap_strdup(xxsnap_sb_cstr(&aname));

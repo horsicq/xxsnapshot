@@ -265,11 +265,11 @@ bool xxsnap_patterns_add(xxsnap_patterns *p, const char *line)
 
 static int fold(int c)
 {
-    return (c >= 'A' && c <= 'Z') ? c + 32 : c == '/' ? '\\' : c;
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
 }
 
 /* The pattern's first literal run must appear at the same position. */
-static bool literal_ok(const xxsnap_patterns *p, size_t i, const char *path, size_t n, bool ci)
+static bool literal_ok(const xxsnap_patterns *p, size_t i, const char *path, size_t n, bool ci, bool backslash_separator)
 {
     size_t a = p->lit_start[i], len = p->lit_len[i], k;
     const char *lit = p->items[i] + a;
@@ -279,7 +279,8 @@ static bool literal_ok(const xxsnap_patterns *p, size_t i, const char *path, siz
         if (ci) {
             x = fold(x);
             y = fold(y);
-        } else {
+        }
+        if (backslash_separator) {
             if (x == '/') x = '\\';
             if (y == '/') y = '\\';
         }
@@ -306,11 +307,13 @@ bool xxsnap_patterns_add_lines(xxsnap_patterns *p, const char *text)
     return ok;
 }
 
-bool xxsnap_patterns_match(const xxsnap_patterns *p, uint32_t provider, const char *path, bool case_insensitive)
+bool xxsnap_patterns_match(const xxsnap_patterns *p, uint32_t provider, const char *path, bool case_insensitive, char files_separator)
 {
     size_t i, n = strlen(path);
+    char separator = provider == XXSNAP_PROVIDER_FILES ? files_separator : '\\';
     for (i = 0; i < p->count; ++i)
-        if (p->providers[i] == provider && literal_ok(p, i, path, n, case_insensitive) && xxsnap_glob_match(p->items[i], path, case_insensitive)) return true;
+        if (p->providers[i] == provider && literal_ok(p, i, path, n, case_insensitive, separator != '/') &&
+            xxsnap_glob_match_path(p->items[i], path, case_insensitive, separator)) return true;
     return false;
 }
 

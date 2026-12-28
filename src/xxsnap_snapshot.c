@@ -125,7 +125,9 @@ xxsnap_status xxsnap_children(const xxsnap_snapshot *s, uint32_t provider, int64
     xxsnap_arena arena;
     xxsql_result r = XXSQL_ERROR;
     size_t cap = 0;
+    char files_separator;
     if (!s || !d || !out) return XXSNAP_INVALID_ARGUMENT;
+    files_separator = xxsnap_files_separator(xxsnap_meta(s, "os"));
     out->items = NULL;
     out->count = 0;
     memset(&arena, 0, sizeof(arena));
@@ -166,7 +168,7 @@ xxsnap_status xxsnap_children(const xxsnap_snapshot *s, uint32_t provider, int64
         n->children = row.children;
         n->descendants = row.descendants;
         xxsnap_sb_clear(&label);
-        xxsnap_row_label(d, &row, &label);
+        xxsnap_row_label(d, &row, files_separator, &label);
         n->name = xxsnap_strdup(xxsnap_sb_cstr(&label));
         n->error = row.error ? xxsnap_strdup(row.error) : NULL;
         out->count++;
@@ -276,7 +278,9 @@ char *xxsnap_node_path(const xxsnap_snapshot *s, int64_t node)
     size_t depth = 0, i;
     xxsnap_sb path, label;
     int64_t id = node;
+    char files_separator;
     if (!s) return NULL;
+    files_separator = xxsnap_files_separator(xxsnap_meta(s, "os"));
     xxsnap_sb_init(&path);
     xxsnap_sb_init(&label);
     while (id > 0 && depth < XXSNAP_MAX_DEPTH && total < (1u << 20)) { /* paths are capped at 1 MiB */
@@ -288,13 +292,13 @@ char *xxsnap_node_path(const xxsnap_snapshot *s, int64_t node)
             break;
         }
         xxsnap_sb_clear(&label);
-        xxsnap_row_label(d, &row, &label);
+        xxsnap_row_label(d, &row, files_separator, &label);
         labels[depth++] = xxsnap_strdup(xxsnap_sb_cstr(&label));
         total += label.size + 1;
         id = row.parent;
         xxsnap_arena_free(&arena);
     }
-    char sep = !d ? '\\' : d->id == XXSNAP_PROVIDER_FILES ? xxsnap_files_separator(xxsnap_meta(s, "os")) : d->sep;
+    char sep = !d ? '\\' : d->id == XXSNAP_PROVIDER_FILES ? files_separator : d->sep;
     for (i = depth; i > 0; --i) {
         xxsnap_sb next;
         xxsnap_sb_init(&next);

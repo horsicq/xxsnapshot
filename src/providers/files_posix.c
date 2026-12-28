@@ -121,6 +121,8 @@ typedef struct fp_ctx {
     bool linux_default;       /* Linux root "/": skip the virtual file systems */
     bool mac_default;         /* default macOS roots */
     bool walking_system_root; /* macOS: the current root is "/" */
+    bool have_output_id;
+    int64_t output_dev, output_inode; /* Active writer, excluded by identity. */
     int64_t data_dev;         /* macOS data volume device, -1 = none */
     int64_t root_dev;
     uint8_t *buffer;
@@ -159,6 +161,11 @@ static int state_of(int e)
     return (e == EACCES || e == EPERM) ? XXSNAP_STATE_DENIED : XXSNAP_STATE_ERROR;
 }
 
+static bool is_output(const fp_ctx *c, const fp_stat *s)
+{
+    return c->have_output_id && s->device == c->output_dev && s->inode == c->output_inode;
+}
+
 static bool join_raw(xxsnap_sb *out, const char *parent, size_t parent_len, const char *name, size_t name_len)
 {
     xxsnap_sb_clear(out);
@@ -172,7 +179,7 @@ static bool join_display(xxsnap_sb *out, const char *parent, size_t parent_len, 
     xxsnap_sb_clear(out);
     if (!xxsnap_sb_append(out, parent, parent_len)) return false;
     if ((!parent_len || parent[parent_len - 1] != '/') && !xxsnap_sb_putc(out, '/')) return false;
-    return xxsnap_escape_name(out, name, name_len);
+    return xxsnap_escape_posix_name(out, name, name_len);
 }
 
 static int kind_of(uint32_t mode)
@@ -529,6 +536,7 @@ static xxsnap_status emit_entry(fp_ctx *c, fp_frame *f, const char *name, size_t
         else c->emitted++;
         goto done;
     }
+    if (is_output(c, &s)) goto done;
     kind = kind_of(s.mode);
     stat_values(&s, v);
     if (kind == XXSNAP_KIND_SYMLINK && read_target(dfd, name, &target)) xxsnap_v_text(&v[XXSNAP_FILE_TARGET], xxsnap_sb_cstr(&target), target.size);
@@ -670,6 +678,7 @@ static xxsnap_status walk(fp_ctx *c, const char *root)
         count_add(state_of(e) == XXSNAP_STATE_DENIED ? &c->denied : &c->errors, root);
         return XXSNAP_OK;
     }
+    if (is_output(c, &s)) return XXSNAP_OK;
     c->root_dev = s.device;
     kind = S_ISDIR(s.mode) ? XXSNAP_KIND_DIR : kind_of(s.mode);
     stat_values(&s, v);
@@ -713,7 +722,7 @@ static xxsnap_status walk(fp_ctx *c, const char *root)
     {
         xxsnap_sb d;
         xxsnap_sb_init(&d);
-        xxsnap_escape_name(&d, root, root_len);
+        xxsnap_escape_posix_name(&d, root, root_len);
         stack[0].display_len = d.size;
         stack[0].display = xxsnap_sb_take(&d);
     }
@@ -801,11 +810,15 @@ static xxsnap_status walk(fp_ctx *c, const char *root)
     return st;
 }
 
-/* Absolute, no trailing '/' except for "/". Caller frees. */
+/* Absolute, without redundant separators or '.' components. Keep '..'
+ * components: cancelling them could change resolution through a symlink.
+ * A failing final '.' keeps its directory requirement for the walk to report.
+ * No trailing '/' except for "/". Caller frees. */
 static char *normalize_root(const char *root)
 {
     xxsnap_sb sb;
-    size_t n;
+    size_t n, read, written, prefix, tail;
+    bool keep_final_dot = false;
     xxsnap_sb_init(&sb);
     if (!root || !*root) return NULL;
     if (root[0] != '/') {
@@ -835,8 +848,31 @@ static char *normalize_root(const char *root)
         return NULL;
     }
     n = sb.size;
-    while (n > 1 && sb.data[n - 1] == '/') sb.data[--n] = 0;
-    sb.size = n;
+    tail = n;
+    while (tail > 1 && sb.data[tail - 1] == '/') --tail;
+    if (tail > 1 && sb.data[tail - 1] == '.' && sb.data[tail - 2] == '/') {
+        fp_stat s;
+        /* file/. must remain an ENOTDIR root, rather than become a file root. */
+        keep_final_dot = fp_stat_at(AT_FDCWD, sb.data, true, &s) != 0 || !S_ISDIR(s.mode);
+    }
+    read = 0;
+    while (read < n && sb.data[read] == '/') ++read;
+    /* POSIX permits exactly two leading slashes to have special meaning. */
+    prefix = read == 2 && read < n ? 2 : 1;
+    written = prefix;
+    while (read < n) {
+        size_t start = read, length;
+        while (read < n && sb.data[read] != '/') ++read;
+        length = read - start;
+        while (read < n && sb.data[read] == '/') ++read;
+        if (length == 1 && sb.data[start] == '.' && !(keep_final_dot && read == n)) continue;
+        if (written > prefix) sb.data[written++] = '/';
+        memmove(sb.data + written, sb.data + start, length);
+        written += length;
+    }
+    if (written == prefix) written = 1;
+    sb.data[written] = 0;
+    sb.size = written;
     return xxsnap_sb_take(&sb);
 }
 
@@ -868,6 +904,15 @@ xxsnap_status xxsnap_files_capture(xxsnap_cap *cap)
     xxsnap_sb_init(&c.tmp);
     xxsnap_sb_init(&c.tmp2);
     xxsnap_sb_init(&list);
+    {
+        const char *output = xxsnap_cap_output_path(cap);
+        fp_stat s;
+        if (output && !fp_stat_at(AT_FDCWD, output, true, &s)) {
+            c.have_output_id = true;
+            c.output_dev = s.device;
+            c.output_inode = s.inode;
+        }
+    }
 
     roots = (char **)calloc((o->file_roots && o->file_root_count ? o->file_root_count : 0) + 2, sizeof(char *));
     if (!roots) return XXSNAP_OUT_OF_MEMORY;
@@ -903,7 +948,7 @@ xxsnap_status xxsnap_files_capture(xxsnap_cap *cap)
             break;
         }
         if (i) xxsnap_sb_putc(&list, '\n');
-        xxsnap_escape_name(&list, roots[i], strlen(roots[i]));
+        xxsnap_escape_posix_name(&list, roots[i], strlen(roots[i]));
     }
     xxsnap_cap_set_roots(cap, xxsnap_sb_cstr(&list));
     for (i = 0; st == XXSNAP_OK && i < count; ++i) {

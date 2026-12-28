@@ -8,8 +8,8 @@
  *
  * The tree holds: regular files, a hard-link pair, a symlink to a file and
  * one to a folder (never followed), a fifo, a socket, names with an invalid
- * UTF-8 byte, a control character and a literal "\xFF" (which displays like
- * the invalid byte but is a different node), a folder without permissions
+ * UTF-8 byte, a control character and a literal "\xFF" (with distinct escaped
+ * display names), a folder without permissions
  * (recorded as access denied unless run as root), a user xattr (when the file
  * system supports it) and a folder chain deeper than PATH_MAX. */
 #ifndef _POSIX_C_SOURCE
@@ -194,6 +194,7 @@ static bool build_tree(void)
          write_rel("dir1/sub/deep.txt", "deep") && mkdir_rel("gone", 0755) && write_rel("gone/g1.txt", "g1") &&
          mkdir_rel("gone/g2", 0755) && write_rel("gone/g2/g3.txt", "g3") && write_rel("hl1", "hard") &&
          write_rel("bad\xFFname.txt", "invalid utf-8") && write_rel("bad\\xFFname.txt", "literal backslash") &&
+         write_rel("test\tfile", "tab") && write_rel("test\\x09file", "backslash") &&
          write_rel("nl\nname", "control") && write_rel("xattr.txt", "xattr") && mkdir_rel("locked", 0755) &&
          write_rel("locked/inner.txt", "inner");
     if (!ok) return false;
@@ -224,9 +225,9 @@ static bool build_tree(void)
 static int64_t tree_nodes(void)
 {
     /* a same del ren_old chmod kindchg (6), dir1 x sub deep (4), gone g1 g2 g3
-     * (4), slink dlink (2), hl1 hl2 (2), fifo, 2 bad names, nl, xattr.txt,
+     * (4), slink dlink (2), hl1 hl2 (2), fifo, 2 bad names, 2 tab names, nl, xattr.txt,
      * locked (+ inner as root), long + 25 levels + longfile.txt */
-    return 6 + 4 + 4 + 2 + 2 + 1 + 2 + 1 + 1 + 1 + (g_root ? 1 : 0) + (g_have_socket ? 1 : 0) + 1 + LONG_LEVELS + 1;
+    return 6 + 4 + 4 + 2 + 2 + 1 + 2 + 2 + 1 + 1 + 1 + (g_root ? 1 : 0) + (g_have_socket ? 1 : 0) + 1 + LONG_LEVELS + 1;
 }
 
 static bool mutate_tree(void)
@@ -419,24 +420,11 @@ static void check_snapshot_a(const char *path, bool deep)
     check_kind(s, "fifo", XXSNAP_KIND_FIFO);
     if (g_have_socket) check_kind(s, "sock", XXSNAP_KIND_SOCKET);
     check_kind(s, "nl\\x0Aname", XXSNAP_KIND_FILE);
-    {
-        /* the invalid byte and the literal text share a display name but are
-         * two nodes (keys are the raw bytes) */
-        int64_t root = find_node(s, "", NULL);
-        xxsnap_node_list l;
-        size_t i, same = 0;
-        if (root && xxsnap_children(s, XXSNAP_PROVIDER_FILES, root, 0, 0, &l) == XXSNAP_OK) {
-            for (i = 0; i < l.count; ++i)
-                if (!strcmp(l.items[i].name, "bad\\xFFname.txt")) {
-                    char *size = node_field(s, l.items[i].id, "size");
-                    ++same;
-                    CHECK_MSG(size && (!strcmp(size, "13") || !strcmp(size, "17")), "bad name size %s", size ? size : "(null)");
-                    free(size);
-                }
-            xxsnap_node_list_free(&l);
-        }
-        CHECK_MSG(same == 2, "%zu nodes named bad\\xFFname.txt, expected 2", same);
-    }
+    /* Invalid bytes and literal escape text have different display paths. */
+    check_field(s, "bad\\xFFname.txt", "size", "13");
+    check_field(s, "bad\\\\xFFname.txt", "size", "17");
+    check_field(s, "test\\x09file", "size", "3");
+    check_field(s, "test\\\\x09file", "size", "9");
     check_field(s, "a.txt", "size", "5");
     check_field(s, "a.txt", "mode", "-rw-r--r-- (0644)");
     check_field(s, "chmod.txt", "mode", "-rw-r--r-- (0644)");
